@@ -2,7 +2,7 @@
 // 頂層不得直接跑：一切動作只在 activate(orca) 被呼叫時發生。
 
 import { readFile as fsReadFile, writeFile as fsWriteFile, rename as fsRename, access as fsAccess, appendFile as fsAppendFile, readdir as fsReaddir, mkdir as fsMkdir } from 'node:fs/promises';
-import { existsSync, appendFileSync } from 'node:fs';
+import { existsSync, appendFileSync, readFileSync } from 'node:fs';
 import { dirname, join, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
@@ -41,6 +41,12 @@ export const STATE_FILES = ['.notify-state', '.llm-state', '.llm-scan-state', '.
 
 // 安裝模式偵測：安裝版目錄 = <plugins>/<publisher.id>/<64 hex contentHash>/，旁邊有 `current` 指標檔；
 // devPluginPaths（開發者部署資料夾）沒有這個結構。安裝版不烤 panel.html（見上）。
+// 規則版本 = manifest 版本。findings 會持久化，檔案沒變動就不會重掃——規則改版後若不主動重掃，
+// 面板會永遠停在舊規則的結果（實際發生：修掉誤報的新版部署後，清單仍是三天前舊規則報的那批）。
+export function readPluginVersion() {
+  try { return String(JSON.parse(readFileSync(new URL('./orca-plugin.json', import.meta.url), 'utf8')).version ?? ''); } catch { return ''; }
+}
+
 export function detectInstallMode(pluginDir, { exists = existsSync } = {}) {
   const dir = String(pluginDir ?? '');
   if (/^[0-9a-f]{64}$/.test(basename(dir)) && exists(join(dirname(dir), 'current'))) return 'installed';
@@ -1039,6 +1045,25 @@ export default async function activate(orca, deps = {}) {
     await writeFile(stateFile('api-url'), `${panelServer.url}/api/action?token=${dashToken}`).catch(() => {});
   }
 
+  // 規則改版 → 重掃所有「有存檔 findings 的檔案」，讓舊規則的結果被新結果取代（消失的進已修正）。
+  // 只掃這些檔不掃全專案：要的是清掉過期結果，不是重新盤點；版本相同就完全不動（不白燒 LLM 額度）。
+  const pluginVersion = deps.pluginVersion ?? readPluginVersion();
+  async function rescanIfRulesChanged() {
+    if (!pluginVersion) return;
+    const got = await orca.host.call(HOST.STORAGE_GET, { key: 'rulesVersion' }).catch(() => null);
+    if (got?.value === pluginVersion) return;
+    const targets = new Map(); // target → worktreeId
+    for (const [wt, byAgent] of Object.entries(memory)) {
+      for (const list of Object.values(byAgent)) for (const f of (Array.isArray(list) ? list : [])) if (f?.target) targets.set(f.target, f.worktreeId ?? wt);
+    }
+    if (targets.size) orca.log?.(`規則版本 ${got?.value ?? '(無)'} → ${pluginVersion}：重掃 ${targets.size} 個有存檔 findings 的檔案`);
+    for (const [target, wt] of targets) {
+      if (!active) return; // 途中被 deactivate 就停，版本不寫回 → 下次啟動重來
+      await scanAndReport(target, wt).catch(() => {});
+    }
+    await orca.host.call(HOST.STORAGE_SET, { key: 'rulesVersion', value: pluginVersion }).catch(() => {});
+  }
+
   active = { watcher, keepalive, panelServer, backfillTimer: null };
   // backfill 必須排在 active 設定「之後」：它開頭的 `if (!active) return` 防的是 deactivate，
   // 但若在這行之前排程，activate 尾段任何 await（如真 panelServer 的 listen）都會讓
@@ -1052,6 +1077,7 @@ export default async function activate(orca, deps = {}) {
         watcher.addWorktree(p, p);
         logScan({ kind: 'watch', path: p, worktreeId: p, ...note('noteWatchStartExisting') });
       }
+      await rescanIfRulesChanged();
       await refreshPanel(); // 無論有無補到都重寫（磁碟上的 panel 可能是舊模板/舊資料）
     } catch (err) {
       orca.log?.(`backfill 失敗：${err?.message ?? err}`);

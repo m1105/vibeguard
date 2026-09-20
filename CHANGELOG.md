@@ -2,6 +2,11 @@
 
 All notable changes to this project. Format loosely follows [Keep a Changelog](https://keepachangelog.com/); versions follow [SemVer](https://semver.org/) with `0.x` meaning the Orca plugin API itself is still experimental.
 
+## [0.2.4] — 2026-09-20 — rule upgrades now refresh stored findings
+
+### Fixed
+- **Findings produced by old rules never went away.** Findings are persisted, and a file is only rescanned when it changes, so after 0.2.2 / 0.2.3 fixed two false-positive sources the panel kept showing the three-day-old results. The worker now stores the rules version (= manifest version); when it differs at startup, every file that has stored findings is rescanned once, stale results are replaced and the vanished ones move to Resolved. Same version → nothing is rescanned (no wasted LLM quota).
+
 ## [0.2.3] — 2026-09-19 — innerHTML rule understands escaping
 
 ### Changed

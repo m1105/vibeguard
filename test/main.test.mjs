@@ -1291,3 +1291,44 @@ test('通知時自動開啟即時頁：.notify-open-dashboard 含 on → 通知�
     assert.equal(written['/st/.notify-open-dashboard'], 'off');
   } finally { deactivate(); }
 });
+
+// ── 規則升級後自動重掃：findings 會持久化，檔案沒變動就永遠停在舊規則的結果（實際發生：
+// 修掉誤報的新版部署後，面板仍是三天前舊規則報的那批）──
+test('版本變更 → 啟動後自動重掃「有存檔 findings 的檔案」，舊規則的結果被新結果取代；版本寫回 storage', async () => {
+  const { orca, store } = fakeOrca();
+  store.set('rulesVersion', '0.0.1-old');
+  store.set('findings', { 'r::/x': { unknown: [
+    { rule: 'stale_rule', severity: 'high', target: '/x/clean.js', line: 3, title: '舊規則誤報', worktreeId: 'r::/x' },
+    { rule: 'stale_rule', severity: 'high', target: '/x/dirty.js', line: 1, title: '舊規則誤報', worktreeId: 'r::/x' },
+  ] } });
+  const read = [];
+  const deps = fakeDeps({
+    pluginVersion: '9.9.9',
+    readFile: async (p) => { read.push(String(p)); return String(p).endsWith('dirty.js') ? 'const k = "AKIAIOSFODNN7EXAMPLE";' : 'const ok = 1;'; },
+  });
+  await activate(orca, deps);
+  try {
+    await Promise.all(deps.deferred);
+    assert.ok(read.includes('/x/clean.js') && read.includes('/x/dirty.js'), '兩個有存檔 findings 的檔都要重掃');
+    const all = Object.values(store.get('findings') ?? {}).flatMap((a) => Object.values(a).flat());
+    assert.ok(!all.some((f) => f.rule === 'stale_rule'), '舊規則的結果要被清掉');
+    assert.deepEqual(all.map((f) => [f.target, f.rule]), [['/x/dirty.js', 'hardcoded_secret_aws_access_key']], '新規則的結果留下');
+    assert.equal(store.get('rulesVersion'), '9.9.9');
+    assert.ok((store.get('resolvedFindings') ?? []).some((f) => f.target === '/x/clean.js'), '消失的舊 finding 進已修正');
+  } finally { deactivate(); }
+});
+
+test('版本相同 → 啟動不重掃（不白燒 LLM 額度）', async () => {
+  const { orca, store } = fakeOrca();
+  store.set('rulesVersion', '9.9.9');
+  store.set('findings', { 'r::/x': { unknown: [{ rule: 'kept_rule', severity: 'high', target: '/x/a.js', line: 1, title: 't', worktreeId: 'r::/x' }] } });
+  const read = [];
+  const deps = fakeDeps({ pluginVersion: '9.9.9', readFile: async (p) => { read.push(String(p)); return 'const ok = 1;'; } });
+  await activate(orca, deps);
+  try {
+    await Promise.all(deps.deferred);
+    assert.ok(!read.includes('/x/a.js'), '版本沒變不得重掃');
+    const all = Object.values(store.get('findings') ?? {}).flatMap((a) => Object.values(a).flat());
+    assert.equal(all.length, 1);
+  } finally { deactivate(); }
+});
